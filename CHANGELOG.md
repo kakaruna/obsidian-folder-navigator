@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 
+## [0.5.1] - 2026-12-31
+
+### Changes
+
+- fix: expand selected folders reliably in large vaults with virtual scrolling via File Explorer `fileItems` API
+- fix: match folders by exact `data-path` scoped to the File Explorer container to avoid duplicate folder name collisions
+- fix: await async `revealLeaf`/`revealInFolder`, skip vault root in parent chain, and retry DOM highlighting
+- test: add unit tests for folder navigation and expansion
+
 ## [0.5.0] - 2025-10-07
 
 ### Changes

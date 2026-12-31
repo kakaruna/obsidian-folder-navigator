@@ -26,14 +26,23 @@ function logError(message: string, ...args: any[]): void {
     console.error(message, ...args);
 }
 
+interface FileExplorerItem {
+    file?: TFolder;
+    el?: HTMLElement;
+    selfEl?: HTMLElement;
+    collapsed?: boolean;
+    setCollapsed?: (collapsed: boolean, recursive?: boolean) => void;
+}
+
 interface FileExplorerView extends View {
-    fileItems: Record<string, any>;
+    fileItems?: Record<string, FileExplorerItem>;
     expandFolder?: (folder: TFolder) => void; // Optional: may not exist in all versions
+    revealInFolder?: (file: TFolder) => Promise<void> | void;
 }
 
 interface FileExplorerInstance {
-    view: FileExplorerView;
-    revealInFolder: (file: any) => void;
+    view?: FileExplorerView;
+    revealInFolder?: (file: TFolder) => Promise<void> | void;
 }
 
 interface InternalPlugins {
@@ -513,13 +522,23 @@ export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
     }
 
     /**
-     * Get all parent folders of a given folder in order from root to leaf
+     * Check whether a folder is the vault root folder
+     */
+    private isRootFolder(folder: TFolder): boolean {
+        if (typeof folder.isRoot === "function") {
+            return folder.isRoot();
+        }
+        return folder.path === "/" || folder.path === "";
+    }
+
+    /**
+     * Get all non-root parent folders of a given folder in order from root to leaf
      */
     private getParentFolderChain(folder: TFolder): TFolder[] {
         const parentChain: TFolder[] = [];
         let currentFolder: TFolder | null = folder.parent;
 
-        while (currentFolder) {
+        while (currentFolder && !this.isRootFolder(currentFolder)) {
             parentChain.unshift(currentFolder); // Add at beginning to get root->leaf order
             currentFolder = currentFolder.parent;
         }
@@ -534,7 +553,7 @@ export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
         try {
             const app = this.app as ExtendedApp;
 
-            if (!app.internalPlugins?.plugins["file-explorer"]?.instance) {
+            if (!app.internalPlugins?.plugins?.["file-explorer"]?.instance) {
                 logError("Could not find file explorer plugin instance");
                 return null;
             }
@@ -542,27 +561,26 @@ export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
             const fileExplorer =
                 app.internalPlugins.plugins["file-explorer"].instance;
 
-            if (typeof fileExplorer.revealInFolder !== "function") {
-                logError(
-                    "revealInFolder method not found on file explorer instance",
-                );
-                return null;
-            }
-
             // Log available methods for debugging
             if (this.plugin.settings.debugMode) {
-                log("File explorer instance methods:", this.plugin);
-                const methods = Object.getOwnPropertyNames(
-                    Object.getPrototypeOf(fileExplorer),
-                );
-                log(methods.join(", "), this.plugin);
+                const proto = Object.getPrototypeOf(fileExplorer);
+                if (proto) {
+                    log("File explorer instance methods:", this.plugin);
+                    log(
+                        Object.getOwnPropertyNames(proto).join(", "),
+                        this.plugin,
+                    );
+                }
 
                 if (fileExplorer.view) {
-                    log("File explorer view methods:", this.plugin);
-                    const viewMethods = Object.getOwnPropertyNames(
-                        Object.getPrototypeOf(fileExplorer.view),
-                    );
-                    log(viewMethods.join(", "), this.plugin);
+                    const viewProto = Object.getPrototypeOf(fileExplorer.view);
+                    if (viewProto) {
+                        log("File explorer view methods:", this.plugin);
+                        log(
+                            Object.getOwnPropertyNames(viewProto).join(", "),
+                            this.plugin,
+                        );
+                    }
                 }
             }
 
@@ -571,6 +589,51 @@ export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
             logError(`Error accessing file explorer: ${error}`);
             return null;
         }
+    }
+
+    /**
+     * Get the File Explorer view, preferring the one with fileItems available
+     */
+    private getFileExplorerView(
+        fileExplorerLeaf: WorkspaceLeaf,
+        fileExplorer: FileExplorerInstance | null,
+    ): FileExplorerView | null {
+        const leafView = fileExplorerLeaf.view as FileExplorerView | undefined;
+        if (leafView?.fileItems) {
+            return leafView;
+        }
+        if (fileExplorer?.view?.fileItems) {
+            return fileExplorer.view;
+        }
+        return leafView || fileExplorer?.view || null;
+    }
+
+    /**
+     * Reveal a folder in the File Explorer using either the view or plugin instance method
+     */
+    private async revealFolderInExplorer(
+        fileExplorerView: FileExplorerView | null,
+        fileExplorer: FileExplorerInstance | null,
+        folder: TFolder,
+    ): Promise<void> {
+        if (typeof fileExplorerView?.revealInFolder === "function") {
+            await Promise.resolve(fileExplorerView.revealInFolder(folder));
+            return;
+        }
+
+        if (typeof fileExplorer?.revealInFolder === "function") {
+            await Promise.resolve(fileExplorer.revealInFolder(folder));
+            return;
+        }
+
+        logError("revealInFolder method not found on file explorer");
+    }
+
+    /**
+     * Wait for the specified number of milliseconds
+     */
+    private delay(ms: number): Promise<void> {
+        return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
     /**
@@ -607,7 +670,7 @@ export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
 
             // Navigate to the newly created folder
             setTimeout(() => {
-                this.navigateToFolder(newFolder);
+                void this.navigateToFolder(newFolder);
             }, 100);
         } catch (error) {
             logError(`Error creating folder: ${error}`);
@@ -618,7 +681,7 @@ export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
     /**
      * Navigate to a folder (same logic as in onChooseItem)
      */
-    private navigateToFolder(folder: TFolder): void {
+    private async navigateToFolder(folder: TFolder): Promise<void> {
         try {
             // Update folder history
             this.updateFolderHistory(folder);
@@ -632,65 +695,60 @@ export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
             }
 
             const fileExplorerLeaf = fileExplorerLeaves[0];
-            this.app.workspace.revealLeaf(fileExplorerLeaf);
+            await this.app.workspace.revealLeaf(fileExplorerLeaf);
             log("File explorer leaf revealed", this.plugin);
 
-            // Get the file explorer instance
+            // Get the file explorer instance and view
             const fileExplorer = this.getFileExplorer();
-            if (!fileExplorer) {
+            const fileExplorerView = this.getFileExplorerView(
+                fileExplorerLeaf,
+                fileExplorer,
+            );
+            if (!fileExplorer && !fileExplorerView) {
                 logError("Failed to get file explorer instance");
                 return;
             }
 
             // Step 1: Reveal the folder in the file explorer
             log(`Revealing folder in explorer: "${folder.path}"`, this.plugin);
-            fileExplorer.revealInFolder(folder);
+            await this.revealFolderInExplorer(
+                fileExplorerView,
+                fileExplorer,
+                folder,
+            );
 
-            // Step 2: Wait a bit for the UI to update, then expand folders using DOM
-            setTimeout(() => {
-                if (this.plugin.settings.expandTargetFolder) {
-                    // Get all parent folders in order
-                    log(
-                        `Expanding parent folders for: "${folder.path}"`,
-                        this.plugin,
+            // Step 2: Expand parent folders and target folder (if enabled)
+            if (
+                this.plugin.settings.expandTargetFolder &&
+                !this.isRootFolder(folder)
+            ) {
+                log(
+                    `Expanding parent folders for: "${folder.path}"`,
+                    this.plugin,
+                );
+                const parentFolders = this.getParentFolderChain(folder);
+                log(
+                    `Parent chain: ${parentFolders.map((f) => f.path).join(" -> ")}`,
+                    this.plugin,
+                );
+
+                // First, expand all non-root parent folders in order from root to leaf
+                for (const parentFolder of parentFolders) {
+                    await this.expandFolderWithFallback(
+                        fileExplorerView,
+                        parentFolder,
                     );
-                    const parentFolders = this.getParentFolderChain(folder);
-                    log(
-                        `Parent chain: ${parentFolders.map((f) => f.name).join(" -> ")}`,
-                        this.plugin,
-                    );
-
-                    // First, expand all parent folders in order from root to leaf
-                    parentFolders.forEach((parentFolder, index) => {
-                        // Use increasing delays to ensure proper sequence
-                        setTimeout(() => {
-                            this.expandFolderByDOMClick(parentFolder.name);
-                        }, index * 50);
-                    });
-
-                    // Then expand the target folder itself (after parents are expanded)
-                    setTimeout(
-                        () => {
-                            log(
-                                `Expanding target folder: "${folder.name}"`,
-                                this.plugin,
-                            );
-                            this.expandFolderByDOMClick(folder.name);
-
-                            // Highlight the folder after expansion
-                            setTimeout(() => {
-                                this.highlightFolderInDOM(folder.name);
-                            }, 200);
-                        },
-                        parentFolders.length * 50 + 100,
-                    );
-                } else {
-                    // Just highlight the folder if we're not expanding
-                    setTimeout(() => {
-                        this.highlightFolderInDOM(folder.name);
-                    }, 200);
                 }
-            }, 100);
+
+                // Then expand the target folder itself
+                log(`Expanding target folder: "${folder.path}"`, this.plugin);
+                await this.expandFolderWithFallback(fileExplorerView, folder);
+            }
+
+            // Step 3: Highlight the folder
+            if (!this.isRootFolder(folder)) {
+                await this.highlightFolderInDOM(fileExplorerView, folder);
+            }
         } catch (error) {
             logError(`Error in folder navigation: ${error}`);
         }
@@ -721,131 +779,215 @@ export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
 
         // Navigate to the selected folder
         setTimeout(() => {
-            this.navigateToFolder(folder);
+            void this.navigateToFolder(folder);
         }, 100);
     }
 
     /**
-     * Expand a folder by finding and clicking its title directly in the DOM
+     * Expand a folder directly via the File Explorer's internal item API.
+     * Returns true if the folder item was found and handled.
      */
-    private expandFolderByDOMClick(folderName: string): void {
-        try {
-            log(`Looking for folder to expand: "${folderName}"`, this.plugin);
+    private expandFolderByAPI(
+        fileExplorerView: FileExplorerView | null,
+        folder: TFolder,
+    ): boolean {
+        const folderItem = fileExplorerView?.fileItems?.[folder.path];
+        if (!folderItem || typeof folderItem.setCollapsed !== "function") {
+            return false;
+        }
 
-            // Find all folder title content elements
-            const allTitleContents = document.querySelectorAll(
-                ".nav-folder-title-content",
-            );
-
-            for (const titleContent of Array.from(allTitleContents)) {
-                if (titleContent.textContent === folderName) {
-                    log(
-                        `Found folder title content: "${folderName}"`,
-                        this.plugin,
-                    );
-
-                    // Get the title element
-                    const titleElement =
-                        titleContent.closest(".nav-folder-title");
-                    if (!(titleElement instanceof HTMLElement)) {
-                        log(
-                            `Could not find title element for: "${folderName}"`,
-                            this.plugin,
-                        );
-                        continue;
-                    }
-
-                    // Get the folder element
-                    const folderElement = titleContent.closest(".nav-folder");
-                    if (!(folderElement instanceof HTMLElement)) {
-                        log(
-                            `Could not find folder element for: "${folderName}"`,
-                            this.plugin,
-                        );
-                        continue;
-                    }
-
-                    // Check if it's collapsed
-                    if (folderElement.classList.contains("is-collapsed")) {
-                        log(
-                            `Folder is collapsed, clicking title to expand: "${folderName}"`,
-                            this.plugin,
-                        );
-                        // Click the title element directly - this is more reliable than the collapse indicator
-                        titleElement.click();
-                        return;
-                    } else {
-                        log(
-                            `Folder already expanded: "${folderName}"`,
-                            this.plugin,
-                        );
-                        return;
-                    }
-                }
-            }
-
+        if (folderItem.collapsed !== false) {
+            log(`Expanding folder via API: "${folder.path}"`, this.plugin);
+            folderItem.setCollapsed(false);
+        } else {
             log(
-                `Could not find folder with name: "${folderName}"`,
+                `Folder already expanded via API: "${folder.path}"`,
                 this.plugin,
             );
+        }
+
+        return true;
+    }
+
+    /**
+     * Find a folder's title element by exact vault path.
+     * Prefers the File Explorer item reference, then falls back to data-path lookup
+     * scoped to the File Explorer container.
+     */
+    private findFolderTitleElement(
+        fileExplorerView: FileExplorerView | null,
+        folderPath: string,
+    ): HTMLElement | null {
+        const folderItem = fileExplorerView?.fileItems?.[folderPath];
+        if (folderItem?.selfEl?.isConnected) {
+            const hasNavTitleClass =
+                folderItem.selfEl.classList?.contains("nav-folder-title");
+            const nestedTitle = folderItem.el?.isConnected
+                ? folderItem.el.querySelector(".nav-folder-title")
+                : null;
+            if (hasNavTitleClass || !nestedTitle) {
+                return folderItem.selfEl;
+            }
+        }
+
+        if (folderItem?.el?.isConnected) {
+            const nestedTitle =
+                folderItem.el.querySelector(".nav-folder-title");
+            if (nestedTitle instanceof HTMLElement && nestedTitle.isConnected) {
+                return nestedTitle;
+            }
+        }
+
+        const root: ParentNode | null =
+            fileExplorerView?.containerEl ||
+            (typeof document !== "undefined" ? document : null);
+        if (!root) {
+            return null;
+        }
+
+        const allTitleElements = root.querySelectorAll(".nav-folder-title");
+        for (const el of Array.from(allTitleElements)) {
+            if (
+                el instanceof HTMLElement &&
+                el.getAttribute("data-path") === folderPath
+            ) {
+                return el;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Expand a folder by finding and clicking its title in the DOM using exact path matching
+     */
+    private expandFolderByDOMClick(
+        fileExplorerView: FileExplorerView | null,
+        folder: TFolder,
+    ): boolean {
+        try {
+            log(`Looking for folder to expand: "${folder.path}"`, this.plugin);
+
+            const titleElement = this.findFolderTitleElement(
+                fileExplorerView,
+                folder.path,
+            );
+            if (!titleElement) {
+                log(
+                    `Could not find folder element for path: "${folder.path}"`,
+                    this.plugin,
+                );
+                return false;
+            }
+
+            const folderElement = titleElement.closest(".nav-folder");
+            if (
+                folderElement &&
+                folderElement.classList.contains("is-collapsed")
+            ) {
+                log(
+                    `Folder is collapsed, clicking title to expand: "${folder.path}"`,
+                    this.plugin,
+                );
+                titleElement.click();
+            } else {
+                log(`Folder already expanded: "${folder.path}"`, this.plugin);
+            }
+
+            return true;
         } catch (error) {
             logError(`Error expanding folder: ${error}`);
+            return false;
         }
     }
 
     /**
-     * Highlight a folder in the DOM by finding and styling its title
+     * Expand a folder using the File Explorer API first, falling back to DOM clicks
+     * with short retries to handle virtualized or delayed rendering.
      */
-    private highlightFolderInDOM(folderName: string): void {
-        try {
-            log(
-                `Looking for folder to highlight: "${folderName}"`,
-                this.plugin,
-            );
+    private async expandFolderWithFallback(
+        fileExplorerView: FileExplorerView | null,
+        folder: TFolder,
+    ): Promise<boolean> {
+        if (this.isRootFolder(folder)) {
+            return true;
+        }
 
-            // Find all folder title content elements
-            const allTitleContents = document.querySelectorAll(
-                ".nav-folder-title-content",
-            );
+        if (this.expandFolderByAPI(fileExplorerView, folder)) {
+            return true;
+        }
 
-            for (const titleContent of Array.from(allTitleContents)) {
-                if (titleContent.textContent === folderName) {
-                    log(
-                        `Found folder to highlight: "${folderName}"`,
-                        this.plugin,
-                    );
+        const maxAttempts = 10;
+        const retryDelayMs = 50;
 
-                    // Get the title element
-                    const titleElement =
-                        titleContent.closest(".nav-folder-title");
-                    if (!(titleElement instanceof HTMLElement)) {
-                        continue;
-                    }
-
-                    // Scroll into view
-                    titleElement.scrollIntoView({
-                        behavior: "smooth",
-                        block: "center",
-                    });
-
-                    // Add highlighting class
-                    titleElement.classList.add("nav-folder-title-highlighted");
-
-                    // Remove after delay
-                    setTimeout(() => {
-                        titleElement.classList.remove(
-                            "nav-folder-title-highlighted",
-                        );
-                    }, 2000);
-
-                    return;
-                }
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (this.expandFolderByAPI(fileExplorerView, folder)) {
+                return true;
             }
 
+            if (this.expandFolderByDOMClick(fileExplorerView, folder)) {
+                await this.delay(retryDelayMs);
+                return true;
+            }
+
+            await this.delay(retryDelayMs);
+        }
+
+        log(`Could not expand folder: "${folder.path}"`, this.plugin);
+        return false;
+    }
+
+    /**
+     * Highlight a folder in the DOM by finding and styling its title using exact path matching
+     */
+    private async highlightFolderInDOM(
+        fileExplorerView: FileExplorerView | null,
+        folder: TFolder,
+    ): Promise<void> {
+        try {
             log(
-                `Could not find folder to highlight: "${folderName}"`,
+                `Looking for folder to highlight: "${folder.path}"`,
                 this.plugin,
             );
+
+            const maxAttempts = 10;
+            const retryDelayMs = 50;
+            let titleElement: HTMLElement | null = null;
+
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                titleElement = this.findFolderTitleElement(
+                    fileExplorerView,
+                    folder.path,
+                );
+                if (titleElement) {
+                    break;
+                }
+                await this.delay(retryDelayMs);
+            }
+
+            if (!titleElement) {
+                log(
+                    `Could not find folder to highlight: "${folder.path}"`,
+                    this.plugin,
+                );
+                return;
+            }
+
+            log(`Found folder to highlight: "${folder.path}"`, this.plugin);
+
+            // Scroll into view
+            titleElement.scrollIntoView?.({
+                behavior: "smooth",
+                block: "center",
+            });
+
+            // Add highlighting class
+            titleElement.classList.add("nav-folder-title-highlighted");
+
+            // Remove after delay
+            setTimeout(() => {
+                titleElement?.classList.remove("nav-folder-title-highlighted");
+            }, 2000);
         } catch (error) {
             logError(`Error highlighting folder: ${error}`);
         }
